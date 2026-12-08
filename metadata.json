@@ -1,0 +1,6 @@
+{
+  "name": "SITAB - Sistem Informasi Tabungan Siswa",
+  "description": "Sistem Informasi Tabungan Siswa MI Muslimat NU berbasis web dengan kontrol akses peran, pencatatan transaksi, persetujuan penarikan, laporan lengkap, migrasi Excel, serta integrasi Google Apps Script dan Google Spreadsheet.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
