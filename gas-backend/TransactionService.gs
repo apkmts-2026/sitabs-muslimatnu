@@ -109,6 +109,13 @@ function cancelTransactionGas(actor, txId, alasan) {
     if (!tx) throw new Error('404: Transaksi tidak ditemukan.');
     if (tx.STATUS === 'BATAL') throw new Error('400: Transaksi sudah dibatalkan.');
 
+    var balances = computeStudentBalancesGas();
+    var currentSaldo = balances[tx.SISWA_ID] ? balances[tx.SISWA_ID].saldo : 0;
+    var dampak = Number(tx.SALDO_DAMPAK) || 0;
+    if (currentSaldo - dampak < 0) {
+      throw new Error('400: Transaksi tidak dapat dibatalkan karena akan membuat saldo siswa menjadi negatif.');
+    }
+
     var note = alasan || 'Dibatalkan Admin';
     updateSheetRowById(SITAB_CONFIG.SHEETS.TRANSAKSI, 'TRANSAKSI_ID', txId, {
       STATUS: 'BATAL',

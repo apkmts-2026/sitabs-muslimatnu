@@ -16,7 +16,19 @@ const sessions = new Map<string, ActiveSession>();
 // Lightweight login attempt tracker to mitigate brute-force login attempts
 const loginAttempts = new Map<string, { count: number; resetAt: number }>();
 
+// Periodic pruning to prevent unbounded memory growth
+function pruneExpiredAuthMaps(): void {
+  const now = Date.now();
+  for (const [token, session] of sessions.entries()) {
+    if (now > session.expiresAt) sessions.delete(token);
+  }
+  for (const [key, entry] of loginAttempts.entries()) {
+    if (now > entry.resetAt) loginAttempts.delete(key);
+  }
+}
+
 export function checkLoginRateLimit(key: string): boolean {
+  if (loginAttempts.size > 500) pruneExpiredAuthMaps();
   const now = Date.now();
   const entry = loginAttempts.get(key);
   if (!entry || now > entry.resetAt) {
@@ -52,6 +64,7 @@ export function toPublicUser(user: UserRecord): PublicUser {
 }
 
 export function createSession(user: UserRecord): ActiveSession {
+  if (sessions.size > 500) pruneExpiredAuthMaps();
   const token = crypto.randomBytes(32).toString('hex');
   const session: ActiveSession = {
     token,
@@ -87,6 +100,22 @@ export function revokeUserSessions(userId: string): void {
   }
 }
 
+export function revokeUserSessionsExcept(userId: string, keepToken?: string): void {
+  for (const [t, s] of sessions.entries()) {
+    if (s.userId === userId && t !== keepToken) {
+      sessions.delete(t);
+    }
+  }
+}
+
+export function revokeAllSessionsExcept(keepToken?: string): void {
+  for (const t of sessions.keys()) {
+    if (t !== keepToken) {
+      sessions.delete(t);
+    }
+  }
+}
+
 export interface AuthenticatedRequest extends Request {
   authSession?: ActiveSession;
   authUser?: UserRecord;
@@ -100,7 +129,11 @@ export function extractBearerToken(req: Request): string {
   return '';
 }
 
-export function createAuthMiddleware(getUserById: (id: string) => UserRecord | undefined) {
+export function createAuthMiddleware(
+  getUserById: (id: string) => UserRecord | undefined,
+  options?: { allowPendingPasswordChange?: boolean }
+) {
+  const allowPending = Boolean(options?.allowPendingPasswordChange);
   return function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     const token = extractBearerToken(req);
     const session = getSession(token);
@@ -112,6 +145,13 @@ export function createAuthMiddleware(getUserById: (id: string) => UserRecord | u
     if (!user || user.STATUS !== 'AKTIF') {
       revokeSession(token);
       res.status(401).json({ error: 'Akun tidak aktif atau tidak ditemukan.' });
+      return;
+    }
+    if (user.MUST_CHANGE_PASSWORD && !allowPending) {
+      res.status(403).json({
+        code: 'PASSWORD_CHANGE_REQUIRED',
+        error: 'Anda wajib mengganti password awal terlebih dahulu sebelum mengakses data SITAB.',
+      });
       return;
     }
     req.authSession = session;

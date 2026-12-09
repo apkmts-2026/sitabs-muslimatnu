@@ -1,8 +1,7 @@
 import 'dotenv/config';
-import express from 'express';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'fs';
 import path from 'path';
-import { createServer as createViteServer } from 'vite';
 import {
   checkLoginRateLimit,
   clearLoginRateLimit,
@@ -11,8 +10,10 @@ import {
   extractBearerToken,
   hashPassword,
   requireRole,
+  revokeAllSessionsExcept,
   revokeSession,
   revokeUserSessions,
+  revokeUserSessionsExcept,
   toPublicUser,
   validatePasswordStrength,
   verifyPassword,
@@ -22,7 +23,6 @@ import {
   analyzeMatrixRows,
   buildImportedEntities,
   parseCsvText,
-  parseRupiahNumber,
 } from './server/csvImporter.ts';
 import {
   appendAuditLog,
@@ -36,6 +36,9 @@ import {
   getAccessibleStudentIds,
   getDb,
   getDefaultCsvPath,
+  getWorkspaceDataDir,
+  getWritableDataDir,
+  isSafeBackupFilename,
   nowJakartaIso,
   readBackupFile,
   sanitizeString,
@@ -63,13 +66,14 @@ import type {
   WithdrawalRequestRecord,
 } from './server/types.ts';
 
-const PORT = 3000;
+const PORT = Number(process.env.PORT) || 3000;
 const GAS_DIR = path.resolve(process.cwd(), 'gas-backend');
 
 // Initialize persistent database & real MI Muslimat NU dataset on startup
 setupDatabase();
 
 const app = express();
+app.set('trust proxy', 1);
 app.use(express.json({ limit: '25mb' }));
 
 // Security headers (no unsafe-inline scripts; frame-friendly for AI Studio preview)
@@ -80,6 +84,79 @@ app.use((_req, res, next) => {
 });
 
 const requireAuth = createAuthMiddleware((id) => getDb().USERS.find((u) => u.USER_ID === id));
+const requireAuthAllowPasswordChange = createAuthMiddleware(
+  (id) => getDb().USERS.find((u) => u.USER_ID === id),
+  { allowPendingPasswordChange: true }
+);
+
+// Express 4 async error wrapper so rejected promises always reach the JSON error handler
+function asyncHandler(
+  fn: (req: AuthenticatedRequest, res: Response, next: NextFunction) => Promise<void> | void
+) {
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+const MAX_MONETARY_AMOUNT = 100_000_000_000; // Rp 100 Miliar safety ceiling
+
+function parseNonNegativeAmount(val: unknown): { ok: boolean; value: number; error?: string } {
+  if (val === undefined || val === null || val === '') {
+    return { ok: true, value: 0 };
+  }
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) return { ok: false, value: 0, error: 'Nominal tidak valid.' };
+    if (val < 0) return { ok: false, value: 0, error: 'Nominal tidak boleh bernilai negatif.' };
+    if (val > MAX_MONETARY_AMOUNT) {
+      return { ok: false, value: 0, error: 'Nominal melebihi batas maksimum transaksi.' };
+    }
+    return { ok: true, value: Math.round(val) };
+  }
+  const raw = String(val).trim();
+  if (!raw) return { ok: true, value: 0 };
+  if (raw.includes('-')) {
+    return { ok: false, value: 0, error: 'Nominal tidak boleh bernilai negatif.' };
+  }
+  const cleaned = raw.replace(/^Rp\.?\s*/i, '').replace(/\s+/g, '');
+  if (!/^\d+(?:[.,]\d{3})*(?:[.,]\d+)?$/.test(cleaned) && !/^\d+$/.test(cleaned)) {
+    return { ok: false, value: 0, error: 'Nominal harus berupa angka yang valid.' };
+  }
+  const normalized = cleaned.replace(/[.,](?=\d{3}(?:[.,]|$))/g, '').replace(',', '.');
+  const num = Number(normalized);
+  if (!Number.isFinite(num) || num < 0) {
+    return { ok: false, value: 0, error: 'Nominal tidak valid.' };
+  }
+  if (num > MAX_MONETARY_AMOUNT) {
+    return { ok: false, value: 0, error: 'Nominal melebihi batas maksimum transaksi.' };
+  }
+  return { ok: true, value: Math.round(num) };
+}
+
+function isAllowedGasWebappUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    return (
+      parsed.hostname === 'script.google.com' ||
+      parsed.hostname === 'script.googleusercontent.com'
+    );
+  } catch {
+    return false;
+  }
+}
+
+const EDITABLE_SETTING_KEYS = new Set([
+  'NAMA_SEKOLAH',
+  'ALAMAT_SEKOLAH',
+  'KEPALA_SEKOLAH',
+  'TAHUN_PELAJARAN',
+  'NOMINAL_WAJIB_DEFAULT',
+  'ZONA_WAKTU',
+  'MATA_UANG',
+  'SESI_AKTIF',
+  'GAS_WEBAPP_URL',
+]);
 
 // Helper: get setting value
 function getSetting(db: SitabDatabase, key: string, fallback = ''): string {
@@ -111,8 +188,8 @@ app.get('/api/auth/status', (_req, res) => {
   });
 });
 
-// Serve uploaded institution logo safely (strictly raster PNG/JPEG/WEBP from data/ directory)
-const LOGO_STORAGE_DIR = path.resolve(process.cwd(), 'data');
+// Serve uploaded institution logo safely (strictly raster PNG/JPEG/WEBP from writable data directory)
+const LOGO_STORAGE_DIR = getWritableDataDir();
 const ALLOWED_LOGO_TYPES: Array<{ mime: string; ext: string }> = [
   { mime: 'image/png', ext: 'png' },
   { mime: 'image/jpeg', ext: 'jpg' },
@@ -120,10 +197,15 @@ const ALLOWED_LOGO_TYPES: Array<{ mime: string; ext: string }> = [
 ];
 
 function findExistingLogoFile(): { filePath: string; mime: string } | null {
-  for (const t of ALLOWED_LOGO_TYPES) {
-    const candidate = path.resolve(LOGO_STORAGE_DIR, `school-logo.${t.ext}`);
-    if (candidate.startsWith(LOGO_STORAGE_DIR + path.sep) && fs.existsSync(candidate)) {
-      return { filePath: candidate, mime: t.mime };
+  const dirs = process.env.SITAB_DATA_DIR
+    ? [LOGO_STORAGE_DIR]
+    : [LOGO_STORAGE_DIR, getWorkspaceDataDir()];
+  for (const dir of dirs) {
+    for (const t of ALLOWED_LOGO_TYPES) {
+      const candidate = path.resolve(dir, `school-logo.${t.ext}`);
+      if (candidate.startsWith(dir + path.sep) && fs.existsSync(candidate)) {
+        return { filePath: candidate, mime: t.mime };
+      }
     }
   }
   return null;
@@ -170,7 +252,7 @@ app.get('/api/school-logo', (_req, res) => {
 });
 
 // One-time first-run Admin setup (only works when no active Admin account exists)
-app.post('/api/auth/bootstrap-admin', async (req, res) => {
+app.post('/api/auth/bootstrap-admin', asyncHandler(async (req, res) => {
   await withDbLock(() => {
     const db = getDb();
     const hasAdmin = db.USERS.some((u) => u.ROLE === 'ADMIN' && u.STATUS === 'AKTIF');
@@ -332,69 +414,73 @@ app.post('/api/auth/bootstrap-admin', async (req, res) => {
       createdAccounts,
     });
   });
-});
+}));
 
 // =========================================================================
 // AUTH ROUTES
 // =========================================================================
-app.post('/api/auth/login', async (req, res) => {
-  const username = sanitizeString(req.body?.username, 60).toLowerCase();
-  const password = String(req.body?.password || '');
-  const ipKey = `${req.ip || 'unknown'}:${username}`;
+app.post('/api/auth/login', async (req, res, next) => {
+  try {
+    const username = sanitizeString(req.body?.username, 60).toLowerCase();
+    const password = String(req.body?.password || '');
+    const ipKey = `${req.ip || 'unknown'}:${username}`;
 
-  if (!checkLoginRateLimit(ipKey)) {
-    res.status(429).json({
-      error: 'Terlalu banyak percobaan login. Silakan tunggu beberapa menit sebelum mencoba lagi.',
-    });
-    return;
-  }
-
-  if (!username || !password) {
-    res.status(400).json({ error: 'Username dan password wajib diisi.' });
-    return;
-  }
-
-  await withDbLock(() => {
-    const db = getDb();
-    const user = db.USERS.find((u) => u.USERNAME.toLowerCase() === username);
-
-    if (!user || !verifyPassword(password, user.SALT, user.PASSWORD_HASH)) {
-      res.status(401).json({ error: 'Username atau password tidak sesuai.' });
+    if (!checkLoginRateLimit(ipKey)) {
+      res.status(429).json({
+        error: 'Terlalu banyak percobaan login. Silakan tunggu beberapa menit sebelum mencoba lagi.',
+      });
       return;
     }
 
-    if (user.STATUS !== 'AKTIF') {
-      res.status(403).json({ error: 'Akun Anda sedang dinonaktifkan. Hubungi Administrator.' });
+    if (!username || !password) {
+      res.status(400).json({ error: 'Username dan password wajib diisi.' });
       return;
     }
 
-    clearLoginRateLimit(ipKey);
-    user.TERAKHIR_LOGIN = nowJakartaIso();
-    appendAuditLog(db, {
-      userId: user.USER_ID,
-      username: user.USERNAME,
-      aktivitas: 'LOGIN',
-      modul: 'AUTH',
-      referensi: user.USER_ID,
-      keterangan: `Login berhasil sebagai ${user.ROLE}.`,
-    });
-    saveDatabase(db);
+    await withDbLock(() => {
+      const db = getDb();
+      const user = db.USERS.find((u) => u.USERNAME.toLowerCase() === username);
 
-    const session = createSession(user);
-    res.json({
-      token: session.token,
-      user: toPublicUser(user),
+      if (!user || !verifyPassword(password, user.SALT, user.PASSWORD_HASH)) {
+        res.status(401).json({ error: 'Username atau password tidak sesuai.' });
+        return;
+      }
+
+      if (user.STATUS !== 'AKTIF') {
+        res.status(403).json({ error: 'Akun Anda sedang dinonaktifkan. Hubungi Administrator.' });
+        return;
+      }
+
+      clearLoginRateLimit(ipKey);
+      user.TERAKHIR_LOGIN = nowJakartaIso();
+      appendAuditLog(db, {
+        userId: user.USER_ID,
+        username: user.USERNAME,
+        aktivitas: 'LOGIN',
+        modul: 'AUTH',
+        referensi: user.USER_ID,
+        keterangan: `Login berhasil sebagai ${user.ROLE}.`,
+      });
+      saveDatabase(db);
+
+      const session = createSession(user);
+      res.json({
+        token: session.token,
+        user: toPublicUser(user),
+      });
     });
-  });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.post('/api/auth/logout', requireAuth, (req: AuthenticatedRequest, res) => {
+app.post('/api/auth/logout', requireAuthAllowPasswordChange, (req: AuthenticatedRequest, res) => {
   const token = extractBearerToken(req);
   if (token) revokeSession(token);
   res.json({ ok: true });
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+app.get('/api/auth/me', requireAuthAllowPasswordChange, (req: AuthenticatedRequest, res) => {
   const db = getDb();
   const user = req.authUser!;
   const assignedClasses =
@@ -432,51 +518,58 @@ app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
   });
 });
 
-app.post('/api/auth/change-password', requireAuth, async (req: AuthenticatedRequest, res) => {
-  const currentPassword = String(req.body?.currentPassword || '');
-  const newPassword = String(req.body?.newPassword || '');
+app.post(
+  '/api/auth/change-password',
+  requireAuthAllowPasswordChange,
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
 
-  const pwErr = validatePasswordStrength(newPassword);
-  if (pwErr) {
-    res.status(400).json({ error: pwErr });
-    return;
-  }
-  if (currentPassword === newPassword) {
-    res.status(400).json({ error: 'Password baru tidak boleh sama dengan password lama.' });
-    return;
-  }
-
-  await withDbLock(() => {
-    const db = getDb();
-    const user = db.USERS.find((u) => u.USER_ID === req.authUser!.USER_ID);
-    if (!user) {
-      res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+    const pwErr = validatePasswordStrength(newPassword);
+    if (pwErr) {
+      res.status(400).json({ error: pwErr });
       return;
     }
-    if (!verifyPassword(currentPassword, user.SALT, user.PASSWORD_HASH)) {
-      res.status(400).json({ error: 'Password saat ini tidak sesuai.' });
+    if (currentPassword === newPassword) {
+      res.status(400).json({ error: 'Password baru tidak boleh sama dengan password lama.' });
       return;
     }
 
-    const { hash, salt } = hashPassword(newPassword);
-    user.PASSWORD_HASH = hash;
-    user.SALT = salt;
-    user.MUST_CHANGE_PASSWORD = false;
-    user.UPDATED_AT = nowJakartaIso();
+    await withDbLock(() => {
+      const db = getDb();
+      const user = db.USERS.find((u) => u.USER_ID === req.authUser!.USER_ID);
+      if (!user) {
+        res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+        return;
+      }
+      if (!verifyPassword(currentPassword, user.SALT, user.PASSWORD_HASH)) {
+        res.status(400).json({ error: 'Password saat ini tidak sesuai.' });
+        return;
+      }
 
-    appendAuditLog(db, {
-      userId: user.USER_ID,
-      username: user.USERNAME,
-      aktivitas: 'UBAH_PASSWORD',
-      modul: 'AUTH',
-      referensi: user.USER_ID,
-      keterangan: 'Pengguna berhasil memperbarui password akun.',
+      const { hash, salt } = hashPassword(newPassword);
+      user.PASSWORD_HASH = hash;
+      user.SALT = salt;
+      user.MUST_CHANGE_PASSWORD = false;
+      user.UPDATED_AT = nowJakartaIso();
+
+      // Revoke other active sessions of this user while keeping the current session active
+      revokeUserSessionsExcept(user.USER_ID, req.authSession?.token);
+
+      appendAuditLog(db, {
+        userId: user.USER_ID,
+        username: user.USERNAME,
+        aktivitas: 'UBAH_PASSWORD',
+        modul: 'AUTH',
+        referensi: user.USER_ID,
+        keterangan: 'Pengguna berhasil memperbarui password akun.',
+      });
+      saveDatabase(db);
+
+      res.json({ ok: true, user: toPublicUser(user) });
     });
-    saveDatabase(db);
-
-    res.json({ ok: true, user: toPublicUser(user) });
-  });
-});
+  })
+);
 
 // =========================================================================
 // DASHBOARD (ROLE-SPECIFIC REAL DATABASE METRICS)
@@ -674,79 +767,102 @@ app.get('/api/classes', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ classes });
 });
 
-app.post('/api/classes', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
-    const db = getDb();
-    const namaKelas = sanitizeString(req.body?.NAMA_KELAS, 20).toUpperCase();
-    const tingkat = Number(req.body?.TINGKAT) || 1;
-    const waliKelasId = sanitizeString(req.body?.WALI_KELAS_ID, 60);
+app.post(
+  '/api/classes',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
+      const db = getDb();
+      const namaKelas = sanitizeString(req.body?.NAMA_KELAS, 20).toUpperCase();
+      const tingkat = Number(req.body?.TINGKAT) || 1;
+      const waliKelasId = sanitizeString(req.body?.WALI_KELAS_ID, 60);
 
-    if (!namaKelas) {
-      res.status(400).json({ error: 'Nama kelas wajib diisi.' });
-      return;
-    }
-    if (db.KELAS.some((k) => k.NAMA_KELAS.toUpperCase() === namaKelas)) {
-      res.status(409).json({ error: `Kelas ${namaKelas} sudah terdaftar.` });
-      return;
-    }
-
-    const newClass = {
-      KELAS_ID: `KLS-${namaKelas.replace(/[^A-Z0-9]/g, '')}`,
-      NAMA_KELAS: namaKelas,
-      TINGKAT: Math.min(6, Math.max(1, Math.round(tingkat))),
-      WALI_KELAS_ID: waliKelasId,
-      STATUS: 'AKTIF' as const,
-    };
-    db.KELAS.push(newClass);
-    appendAuditLog(db, {
-      userId: req.authUser!.USER_ID,
-      username: req.authUser!.USERNAME,
-      aktivitas: 'TAMBAH_KELAS',
-      modul: 'KELAS',
-      referensi: newClass.KELAS_ID,
-      keterangan: `Menambahkan kelas ${newClass.NAMA_KELAS}.`,
-    });
-    saveDatabase(db);
-    res.status(201).json({ kelas: newClass });
-  });
-});
-
-app.put('/api/classes/:id', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
-    const db = getDb();
-    const kelas = db.KELAS.find((k) => k.KELAS_ID === req.params.id);
-    if (!kelas) {
-      res.status(404).json({ error: 'Kelas tidak ditemukan.' });
-      return;
-    }
-
-    if (req.body?.WALI_KELAS_ID !== undefined) {
-      const waliId = sanitizeString(req.body.WALI_KELAS_ID, 60);
-      if (waliId) {
-        const guru = db.USERS.find((u) => u.USER_ID === waliId && u.ROLE === 'GURU');
+      const codePart = namaKelas.replace(/[^A-Z0-9]/g, '');
+      if (!namaKelas || !codePart) {
+        res.status(400).json({ error: 'Nama kelas wajib diisi dengan huruf atau angka.' });
+        return;
+      }
+      const kelasId = `KLS-${codePart}`;
+      if (
+        db.KELAS.some(
+          (k) => k.NAMA_KELAS.toUpperCase() === namaKelas || k.KELAS_ID === kelasId
+        )
+      ) {
+        res.status(409).json({ error: `Kelas ${namaKelas} sudah terdaftar.` });
+        return;
+      }
+      if (waliKelasId) {
+        const guru = db.USERS.find((u) => u.USER_ID === waliKelasId && u.ROLE === 'GURU');
         if (!guru) {
           res.status(400).json({ error: 'Wali kelas harus berasal dari pengguna dengan peran GURU.' });
           return;
         }
       }
-      kelas.WALI_KELAS_ID = waliId;
-    }
-    if (req.body?.STATUS === 'AKTIF' || req.body?.STATUS === 'NONAKTIF') {
-      kelas.STATUS = req.body.STATUS;
-    }
 
-    appendAuditLog(db, {
-      userId: req.authUser!.USER_ID,
-      username: req.authUser!.USERNAME,
-      aktivitas: 'UBAH_KELAS',
-      modul: 'KELAS',
-      referensi: kelas.KELAS_ID,
-      keterangan: `Memperbarui konfigurasi kelas ${kelas.NAMA_KELAS}.`,
+      const newClass = {
+        KELAS_ID: kelasId,
+        NAMA_KELAS: namaKelas,
+        TINGKAT: Math.min(6, Math.max(1, Math.round(tingkat))),
+        WALI_KELAS_ID: waliKelasId,
+        STATUS: 'AKTIF' as const,
+      };
+      db.KELAS.push(newClass);
+      appendAuditLog(db, {
+        userId: req.authUser!.USER_ID,
+        username: req.authUser!.USERNAME,
+        aktivitas: 'TAMBAH_KELAS',
+        modul: 'KELAS',
+        referensi: newClass.KELAS_ID,
+        keterangan: `Menambahkan kelas ${newClass.NAMA_KELAS}.`,
+      });
+      saveDatabase(db);
+      res.status(201).json({ kelas: newClass });
     });
-    saveDatabase(db);
-    res.json({ kelas });
-  });
-});
+  })
+);
+
+app.put(
+  '/api/classes/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
+      const db = getDb();
+      const kelas = db.KELAS.find((k) => k.KELAS_ID === req.params.id);
+      if (!kelas) {
+        res.status(404).json({ error: 'Kelas tidak ditemukan.' });
+        return;
+      }
+
+      if (req.body?.WALI_KELAS_ID !== undefined) {
+        const waliId = sanitizeString(req.body.WALI_KELAS_ID, 60);
+        if (waliId) {
+          const guru = db.USERS.find((u) => u.USER_ID === waliId && u.ROLE === 'GURU');
+          if (!guru) {
+            res.status(400).json({ error: 'Wali kelas harus berasal dari pengguna dengan peran GURU.' });
+            return;
+          }
+        }
+        kelas.WALI_KELAS_ID = waliId;
+      }
+      if (req.body?.STATUS === 'AKTIF' || req.body?.STATUS === 'NONAKTIF') {
+        kelas.STATUS = req.body.STATUS;
+      }
+
+      appendAuditLog(db, {
+        userId: req.authUser!.USER_ID,
+        username: req.authUser!.USERNAME,
+        aktivitas: 'UBAH_KELAS',
+        modul: 'KELAS',
+        referensi: kelas.KELAS_ID,
+        keterangan: `Memperbarui konfigurasi kelas ${kelas.NAMA_KELAS}.`,
+      });
+      saveDatabase(db);
+      res.json({ kelas });
+    });
+  })
+);
 
 // =========================================================================
 // STUDENTS MODULE
@@ -794,8 +910,12 @@ app.get('/api/students', requireAuth, (req: AuthenticatedRequest, res) => {
   res.json({ students });
 });
 
-app.post('/api/students', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
+app.post(
+  '/api/students',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
     const db = getDb();
     const nama = sanitizeString(req.body?.NAMA_SISWA, 120).toUpperCase();
     const kelasId = sanitizeString(req.body?.KELAS_ID, 40);
@@ -834,10 +954,15 @@ app.post('/api/students', requireAuth, requireRole('ADMIN'), async (req: Authent
     saveDatabase(db);
     res.status(201).json({ student });
   });
-});
+  })
+);
 
-app.put('/api/students/:id', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
+app.put(
+  '/api/students/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
     const db = getDb();
     const student = findStudentById(db, req.params.id);
     if (!student) {
@@ -884,10 +1009,15 @@ app.put('/api/students/:id', requireAuth, requireRole('ADMIN'), async (req: Auth
     saveDatabase(db);
     res.json({ student });
   });
-});
+  })
+);
 
-app.post('/api/students/import', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
+app.post(
+  '/api/students/import',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
     const db = getDb();
     const rows = Array.isArray(req.body?.students) ? req.body.students : [];
     if (rows.length === 0) {
@@ -947,7 +1077,8 @@ app.post('/api/students/import', requireAuth, requireRole('ADMIN'), async (req: 
     saveDatabase(db);
     res.json({ created, skipped });
   });
-});
+  })
+);
 
 // =========================================================================
 // USERS & PARENTS MODULE (ADMIN ONLY)
@@ -977,8 +1108,12 @@ app.get('/api/users', requireAuth, requireRole('ADMIN'), (_req, res) => {
   res.json({ users });
 });
 
-app.post('/api/users', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
+app.post(
+  '/api/users',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
     const db = getDb();
     const username = sanitizeString(req.body?.USERNAME, 40).toLowerCase();
     const password = String(req.body?.PASSWORD || '');
@@ -1080,10 +1215,15 @@ app.post('/api/users', requireAuth, requireRole('ADMIN'), async (req: Authentica
     saveDatabase(db);
     res.status(201).json({ user: toPublicUser(newUser) });
   });
-});
+  })
+);
 
-app.put('/api/users/:id', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
+app.put(
+  '/api/users/:id',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
     const db = getDb();
     const user = db.USERS.find((u) => u.USER_ID === req.params.id);
     if (!user) {
@@ -1172,7 +1312,8 @@ app.put('/api/users/:id', requireAuth, requireRole('ADMIN'), async (req: Authent
     saveDatabase(db);
     res.json({ user: toPublicUser(user) });
   });
-});
+  })
+);
 
 // =========================================================================
 // TRANSACTIONS MODULE
@@ -1231,15 +1372,15 @@ app.post(
   '/api/transactions',
   requireAuth,
   requireRole('ADMIN', 'PETUGAS'),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     await withDbLock(() => {
       const db = getDb();
       const tanggal = sanitizeString(req.body?.TANGGAL_TRANSAKSI, 20);
       const siswaId = sanitizeString(req.body?.SISWA_ID, 40);
       const kelasId = sanitizeString(req.body?.KELAS_ID, 40);
-      const wajib = parseRupiahNumber(req.body?.TABUNGAN_WAJIB);
-      const reguler = parseRupiahNumber(req.body?.TABUNGAN_REGULER);
-      const potongan = parseRupiahNumber(req.body?.POTONGAN);
+      const wajibParsed = parseNonNegativeAmount(req.body?.TABUNGAN_WAJIB);
+      const regulerParsed = parseNonNegativeAmount(req.body?.TABUNGAN_REGULER);
+      const potonganParsed = parseNonNegativeAmount(req.body?.POTONGAN);
       const keterangan = sanitizeString(req.body?.KETERANGAN, 250);
       const sesiRaw = sanitizeString(req.body?.SESI, 10).toUpperCase();
       const sesi: SessionPeriod = sesiRaw === 'SIANG' ? 'SIANG' : 'PAGI';
@@ -1249,6 +1390,22 @@ app.post(
         res.status(400).json({ error: 'Format tanggal transaksi tidak valid (harus YYYY-MM-DD).' });
         return;
       }
+
+      if (!wajibParsed.ok) {
+        res.status(400).json({ error: `Tabungan Wajib: ${wajibParsed.error}` });
+        return;
+      }
+      if (!regulerParsed.ok) {
+        res.status(400).json({ error: `Tabungan Reguler: ${regulerParsed.error}` });
+        return;
+      }
+      if (!potonganParsed.ok) {
+        res.status(400).json({ error: `Potongan: ${potonganParsed.error}` });
+        return;
+      }
+      const wajib = wajibParsed.value;
+      const reguler = regulerParsed.value;
+      const potongan = potonganParsed.value;
 
       const student = findStudentById(db, siswaId);
       if (!student || student.STATUS !== 'AKTIF') {
@@ -1260,15 +1417,6 @@ app.post(
         res.status(400).json({
           error: 'Kelas yang dipilih tidak sesuai dengan kelas siswa yang terdaftar.',
         });
-        return;
-      }
-
-      if (
-        Number(req.body?.TABUNGAN_WAJIB) < 0 ||
-        Number(req.body?.TABUNGAN_REGULER) < 0 ||
-        Number(req.body?.POTONGAN) < 0
-      ) {
-        res.status(400).json({ error: 'Nominal tidak boleh bernilai negatif.' });
         return;
       }
 
@@ -1364,14 +1512,14 @@ app.post(
         saldoSetelah: updatedBalance.SALDO_AKHIR,
       });
     });
-  }
+  })
 );
 
 app.post(
   '/api/transactions/:id/cancel',
   requireAuth,
   requireRole('ADMIN'),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     await withDbLock(() => {
       const db = getDb();
       const tx = findTransactionById(db, req.params.id);
@@ -1381,6 +1529,13 @@ app.post(
       }
       if (tx.STATUS === 'BATAL') {
         res.status(400).json({ error: 'Transaksi ini sudah dibatalkan sebelumnya.' });
+        return;
+      }
+      const currentBal = computeSingleStudentBalance(db, tx.SISWA_ID);
+      if (currentBal.SALDO_AKHIR - tx.SALDO_DAMPAK < 0) {
+        res.status(400).json({
+          error: `Transaksi tidak dapat dibatalkan karena akan membuat saldo siswa menjadi negatif (Saldo saat ini: Rp ${currentBal.SALDO_AKHIR.toLocaleString('id-ID')}).`,
+        });
         return;
       }
       const alasan = sanitizeString(req.body?.alasan || 'Dibatalkan oleh Administrator', 200);
@@ -1399,7 +1554,7 @@ app.post(
       saveDatabase(db);
       res.json({ transaction: tx });
     });
-  }
+  })
 );
 
 // =========================================================================
@@ -1435,12 +1590,12 @@ app.post(
   '/api/withdrawals',
   requireAuth,
   requireRole('ADMIN', 'PETUGAS', 'ORANG_TUA'),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     await withDbLock(() => {
       const db = getDb();
       const user = req.authUser!;
       const siswaId = sanitizeString(req.body?.SISWA_ID, 40);
-      const jumlah = parseRupiahNumber(req.body?.JUMLAH_PENARIKAN);
+      const jumlahParsed = parseNonNegativeAmount(req.body?.JUMLAH_PENARIKAN);
       const alasan = sanitizeString(req.body?.ALASAN, 250);
 
       const allowedStudents = getAccessibleStudentIds(db, user);
@@ -1448,6 +1603,12 @@ app.post(
         res.status(403).json({ error: 'Anda tidak memiliki akses untuk mengajukan penarikan bagi siswa ini.' });
         return;
       }
+
+      if (!jumlahParsed.ok) {
+        res.status(400).json({ error: `Jumlah penarikan: ${jumlahParsed.error}` });
+        return;
+      }
+      const jumlah = jumlahParsed.value;
 
       const student = findStudentById(db, siswaId);
       if (!student || student.STATUS !== 'AKTIF') {
@@ -1464,9 +1625,17 @@ app.post(
       }
 
       const bal = computeSingleStudentBalance(db, siswaId);
-      if (jumlah > bal.SALDO_AKHIR) {
+      const pendingTotal = db.PENGAJUAN_PENARIKAN.filter(
+        (w) => w.SISWA_ID === siswaId && w.STATUS === 'MENUNGGU'
+      ).reduce((sum, w) => sum + w.JUMLAH_PENARIKAN, 0);
+
+      if (jumlah + pendingTotal > bal.SALDO_AKHIR) {
+        const sisaBisaDiajukan = Math.max(0, bal.SALDO_AKHIR - pendingTotal);
         res.status(400).json({
-          error: `Jumlah penarikan melebihi saldo siswa saat ini (Rp ${bal.SALDO_AKHIR.toLocaleString('id-ID')}).`,
+          error:
+            pendingTotal > 0
+              ? `Jumlah penarikan ditambah pengajuan yang masih menunggu (Rp ${pendingTotal.toLocaleString('id-ID')}) melebihi saldo siswa (maksimal sisa dapat diajukan: Rp ${sisaBisaDiajukan.toLocaleString('id-ID')}).`
+              : `Jumlah penarikan melebihi saldo siswa saat ini (Rp ${bal.SALDO_AKHIR.toLocaleString('id-ID')}).`,
         });
         return;
       }
@@ -1498,7 +1667,7 @@ app.post(
       saveDatabase(db);
       res.status(201).json({ withdrawal: reqRecord });
     });
-  }
+  })
 );
 
 // ONLY ADMIN can approve or reject withdrawals (Petugas strictly blocked with 403)
@@ -1506,7 +1675,7 @@ app.post(
   '/api/withdrawals/:id/decision',
   requireAuth,
   requireRole('ADMIN'),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     await withDbLock(() => {
       const db = getDb();
       const withdrawal = db.PENGAJUAN_PENARIKAN.find((w) => w.PENGAJUAN_ID === req.params.id);
@@ -1566,6 +1735,7 @@ app.post(
       }
 
       const today = todayJakartaDate();
+      const jakartaHour = Number(now.slice(11, 13));
       const txId = `TRX-PNR-${today.replace(/-/g, '')}-${String(db.TRANSAKSI.length + 1).padStart(5, '0')}`;
       const debitTx: TransactionRecord = {
         TRANSAKSI_ID: txId,
@@ -1584,7 +1754,7 @@ app.post(
         KETERANGAN: `Penarikan disetujui: ${withdrawal.ALASAN}${catatanAdmin ? ` (${catatanAdmin})` : ''}`,
         PENGIMPUT_ID: req.authUser!.USER_ID,
         PENGIMPUT_NAMA: req.authUser!.NAMA_LENGKAP,
-        SESI: new Date().getHours() >= 12 ? 'SIANG' : 'PAGI',
+        SESI: jakartaHour >= 12 ? 'SIANG' : 'PAGI',
         STATUS: 'AKTIF',
         REFERENSI_ID: withdrawal.PENGAJUAN_ID,
         CREATED_AT: now,
@@ -1613,7 +1783,7 @@ app.post(
         saldoSetelah: liveBalance.SALDO_AKHIR - withdrawal.JUMLAH_PENARIKAN,
       });
     });
-  }
+  })
 );
 
 // =========================================================================
@@ -1715,8 +1885,12 @@ app.post('/api/migration/preview', requireAuth, requireRole('ADMIN'), (req, res)
   });
 });
 
-app.post('/api/migration/commit', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
+app.post(
+  '/api/migration/commit',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
     const db = getDb();
     const useDefault = Boolean(req.body?.useDefaultFile);
     let matrix: string[][] = [];
@@ -1763,13 +1937,14 @@ app.post('/api/migration/commit', requireAuth, requireRole('ADMIN'), async (req:
       issuesCount: preview.issues.length,
     });
   });
-});
+  })
+);
 
 app.post(
   '/api/migration/issues/:id/resolve',
   requireAuth,
   requireRole('ADMIN'),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     await withDbLock(() => {
       const db = getDb();
       const issue = db.MIGRATION_ISSUES.find((i) => i.ISSUE_ID === req.params.id);
@@ -1840,67 +2015,75 @@ app.post(
       saveDatabase(db);
       res.json({ issue });
     });
-  }
+  })
 );
 
 // =========================================================================
 // SETTINGS, BACKUP & AUDIT LOG (ADMIN ONLY)
 // =========================================================================
-app.get('/api/settings', requireAuth, (_req, res) => {
+app.get('/api/settings', requireAuth, requireRole('ADMIN'), (_req, res) => {
   const db = getDb();
   res.json({ settings: db.PENGATURAN });
 });
 
-app.put('/api/settings', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
-    const db = getDb();
-    const updates = Array.isArray(req.body?.settings) ? req.body.settings : [];
-    for (const item of updates) {
-      const key = sanitizeString(item?.SETTING_KEY, 60).toUpperCase();
-      const value = sanitizeString(item?.SETTING_VALUE, 500);
-      if (!key) continue;
-      if (key === 'GAS_WEBAPP_URL' && value) {
-        // Strict allowlist for Google Apps Script Web App URL
-        if (
-          !value.startsWith('https://script.google.com/') &&
-          !value.startsWith('https://script.googleusercontent.com/')
-        ) {
+app.put(
+  '/api/settings',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
+      const db = getDb();
+      const updates = Array.isArray(req.body?.settings) ? req.body.settings : [];
+      for (const item of updates) {
+        const key = sanitizeString(item?.SETTING_KEY, 60).toUpperCase();
+        const value = sanitizeString(item?.SETTING_VALUE, 500);
+        if (!key || !EDITABLE_SETTING_KEYS.has(key)) continue;
+        if (key === 'GAS_WEBAPP_URL' && value && !isAllowedGasWebappUrl(value)) {
           res.status(400).json({
-            error: 'URL Google Apps Script harus diawali dengan https://script.google.com/',
+            error: 'URL Google Apps Script harus HTTPS resmi dari script.google.com.',
           });
           return;
         }
+        if (key === 'NOMINAL_WAJIB_DEFAULT') {
+          const parsedNominal = parseNonNegativeAmount(value);
+          if (!parsedNominal.ok || parsedNominal.value <= 0) {
+            res.status(400).json({
+              error: 'Nominal tabungan wajib default harus berupa angka lebih dari 0.',
+            });
+            return;
+          }
+        }
+        const existing = db.PENGATURAN.find((s) => s.SETTING_KEY === key);
+        if (existing) {
+          existing.SETTING_VALUE = value;
+        } else {
+          db.PENGATURAN.push({
+            SETTING_KEY: key,
+            SETTING_VALUE: value,
+            KETERANGAN: sanitizeString(item?.KETERANGAN, 150),
+          });
+        }
       }
-      const existing = db.PENGATURAN.find((s) => s.SETTING_KEY === key);
-      if (existing) {
-        existing.SETTING_VALUE = value;
-      } else {
-        db.PENGATURAN.push({
-          SETTING_KEY: key,
-          SETTING_VALUE: value,
-          KETERANGAN: sanitizeString(item?.KETERANGAN, 150),
-        });
-      }
-    }
 
-    appendAuditLog(db, {
-      userId: req.authUser!.USER_ID,
-      username: req.authUser!.USERNAME,
-      aktivitas: 'UBAH_PENGATURAN',
-      modul: 'PENGATURAN',
-      referensi: 'PENGATURAN_SISTEM',
-      keterangan: 'Memperbarui konfigurasi sekolah dan sistem SITAB.',
+      appendAuditLog(db, {
+        userId: req.authUser!.USER_ID,
+        username: req.authUser!.USERNAME,
+        aktivitas: 'UBAH_PENGATURAN',
+        modul: 'PENGATURAN',
+        referensi: 'PENGATURAN_SISTEM',
+        keterangan: 'Memperbarui konfigurasi sekolah dan sistem SITAB.',
+      });
+      saveDatabase(db);
+      res.json({ settings: db.PENGATURAN });
     });
-    saveDatabase(db);
-    res.json({ settings: db.PENGATURAN });
-  });
-});
+  })
+);
 
 app.post(
   '/api/settings/logo',
   requireAuth,
   requireRole('ADMIN'),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     const dataUrl = String(req.body?.dataUrl || '').trim();
     const match = dataUrl.match(/^data:(image\/(?:png|jpeg|webp));base64,([A-Za-z0-9+/=\r\n]+)$/);
     if (!match) {
@@ -1968,14 +2151,14 @@ app.post(
       saveDatabase(db);
       res.json({ logoUrl });
     });
-  }
+  })
 );
 
 app.delete(
   '/api/settings/logo',
   requireAuth,
   requireRole('ADMIN'),
-  async (req: AuthenticatedRequest, res) => {
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
     await withDbLock(() => {
       for (const t of ALLOWED_LOGO_TYPES) {
         const oldPath = path.resolve(LOGO_STORAGE_DIR, `school-logo.${t.ext}`);
@@ -2000,7 +2183,7 @@ app.delete(
       saveDatabase(db);
       res.json({ ok: true, logoUrl: '' });
     });
-  }
+  })
 );
 
 app.get('/api/backups', requireAuth, requireRole('ADMIN'), (_req, res) => {
@@ -2008,94 +2191,129 @@ app.get('/api/backups', requireAuth, requireRole('ADMIN'), (_req, res) => {
   res.json({ backups: db.BACKUPS });
 });
 
-app.post('/api/backups', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
-    const db = getDb();
-    const notes = sanitizeString(req.body?.notes || 'Backup manual database SITAB', 200);
-    const meta = createBackupSnapshot(db, req.authUser!.USERNAME, notes);
-    appendAuditLog(db, {
-      userId: req.authUser!.USER_ID,
-      username: req.authUser!.USERNAME,
-      aktivitas: 'BUAT_BACKUP',
-      modul: 'BACKUP',
-      referensi: meta.BACKUP_ID,
-      keterangan: `Snapshot backup dibuat (${meta.TOTAL_STUDENTS} siswa, ${meta.TOTAL_TRANSACTIONS} transaksi).`,
+app.post(
+  '/api/backups',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
+      const db = getDb();
+      const notes = sanitizeString(req.body?.notes || 'Backup manual database SITAB', 200);
+      const meta = createBackupSnapshot(db, req.authUser!.USERNAME, notes);
+      appendAuditLog(db, {
+        userId: req.authUser!.USER_ID,
+        username: req.authUser!.USERNAME,
+        aktivitas: 'BUAT_BACKUP',
+        modul: 'BACKUP',
+        referensi: meta.BACKUP_ID,
+        keterangan: `Snapshot backup dibuat (${meta.TOTAL_STUDENTS} siswa, ${meta.TOTAL_TRANSACTIONS} transaksi).`,
+      });
+      saveDatabase(db);
+      res.status(201).json({ backup: meta });
     });
-    saveDatabase(db);
-    res.status(201).json({ backup: meta });
-  });
-});
+  })
+);
 
 app.get('/api/backups/:filename/download', requireAuth, requireRole('ADMIN'), (req, res) => {
-  const content = readBackupFile(String(req.params.filename || ''));
+  const requested = String(req.params.filename || '');
+  if (!isSafeBackupFilename(requested)) {
+    res.status(400).json({ error: 'Nama file backup tidak valid.' });
+    return;
+  }
+  const content = readBackupFile(requested);
   if (!content) {
     res.status(404).json({ error: 'File backup tidak ditemukan.' });
     return;
   }
   res.setHeader('Content-Type', 'application/json; charset=utf-8');
-  res.setHeader(
-    'Content-Disposition',
-    `attachment; filename="${path.basename(String(req.params.filename))}"`
-  );
+  res.setHeader('Content-Disposition', `attachment; filename="${requested}"`);
   res.send(content);
 });
 
-app.post('/api/backups/restore', requireAuth, requireRole('ADMIN'), async (req: AuthenticatedRequest, res) => {
-  await withDbLock(() => {
-    const db = getDb();
-    const filename = sanitizeString(req.body?.filename, 120);
-    let rawJson = '';
+app.post(
+  '/api/backups/restore',
+  requireAuth,
+  requireRole('ADMIN'),
+  asyncHandler(async (req: AuthenticatedRequest, res) => {
+    await withDbLock(() => {
+      const db = getDb();
+      const filename = sanitizeString(req.body?.filename, 120);
+      let rawJson = '';
 
-    if (filename) {
-      const content = readBackupFile(filename);
-      if (!content) {
-        res.status(404).json({ error: 'File backup tidak ditemukan.' });
+      if (filename) {
+        if (!isSafeBackupFilename(filename)) {
+          res.status(400).json({ error: 'Nama file backup tidak valid.' });
+          return;
+        }
+        const content = readBackupFile(filename);
+        if (!content) {
+          res.status(404).json({ error: 'File backup tidak ditemukan.' });
+          return;
+        }
+        rawJson = content;
+      } else if (req.body?.snapshot && typeof req.body.snapshot === 'object') {
+        rawJson = JSON.stringify(req.body.snapshot);
+      } else {
+        res.status(400).json({ error: 'Pilih file backup atau unggah file JSON backup yang valid.' });
         return;
       }
-      rawJson = content;
-    } else if (req.body?.snapshot && typeof req.body.snapshot === 'object') {
-      rawJson = JSON.stringify(req.body.snapshot);
-    } else {
-      res.status(400).json({ error: 'Pilih file backup atau unggah file JSON backup yang valid.' });
-      return;
-    }
 
-    let parsed: SitabDatabase;
-    try {
-      parsed = JSON.parse(rawJson) as SitabDatabase;
-      if (!Array.isArray(parsed.SISWA) || !Array.isArray(parsed.TRANSAKSI) || !Array.isArray(parsed.KELAS)) {
-        throw new Error('Struktur backup tidak valid.');
+      let parsed: SitabDatabase;
+      try {
+        parsed = JSON.parse(rawJson) as SitabDatabase;
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          !Array.isArray(parsed.SISWA) ||
+          !Array.isArray(parsed.TRANSAKSI) ||
+          !Array.isArray(parsed.KELAS) ||
+          !Array.isArray(parsed.USERS) ||
+          !Array.isArray(parsed.PENGATURAN)
+        ) {
+          throw new Error('Struktur backup tidak valid.');
+        }
+        parsed.ORANG_TUA = Array.isArray(parsed.ORANG_TUA) ? parsed.ORANG_TUA : [];
+        parsed.RELASI_ORANG_TUA = Array.isArray(parsed.RELASI_ORANG_TUA) ? parsed.RELASI_ORANG_TUA : [];
+        parsed.PENGAJUAN_PENARIKAN = Array.isArray(parsed.PENGAJUAN_PENARIKAN)
+          ? parsed.PENGAJUAN_PENARIKAN
+          : [];
+        parsed.AUDIT_LOG = Array.isArray(parsed.AUDIT_LOG) ? parsed.AUDIT_LOG : [];
+        parsed.MIGRATION_ISSUES = Array.isArray(parsed.MIGRATION_ISSUES)
+          ? parsed.MIGRATION_ISSUES
+          : [];
+        parsed.MIGRATION_SUMMARY = parsed.MIGRATION_SUMMARY ?? null;
+      } catch {
+        res.status(400).json({ error: 'Format file backup JSON tidak valid atau tabel tidak lengkap.' });
+        return;
       }
-    } catch {
-      res.status(400).json({ error: 'Format file backup JSON tidak valid.' });
-      return;
-    }
 
-    // Create automatic safety backup before restore
-    createBackupSnapshot(db, req.authUser!.USERNAME, 'Backup otomatis sebelum restore');
+      // Create automatic safety backup before restore
+      createBackupSnapshot(db, req.authUser!.USERNAME, 'Backup otomatis sebelum restore');
 
-    // Preserve current admin user if restored snapshot doesn't contain it
-    if (!parsed.USERS?.some((u) => u.USER_ID === req.authUser!.USER_ID)) {
-      parsed.USERS = [...(parsed.USERS || []), req.authUser!];
-    }
-    parsed.BACKUPS = db.BACKUPS;
+      // Preserve current admin user if restored snapshot doesn't contain it
+      if (!parsed.USERS.some((u) => u.USER_ID === req.authUser!.USER_ID)) {
+        parsed.USERS = [...parsed.USERS, req.authUser!];
+      }
+      parsed.BACKUPS = db.BACKUPS;
 
-    appendAuditLog(parsed, {
-      userId: req.authUser!.USER_ID,
-      username: req.authUser!.USERNAME,
-      aktivitas: 'RESTORE_BACKUP',
-      modul: 'BACKUP',
-      referensi: filename || 'UPLOAD_JSON',
-      keterangan: `Database dipulihkan (${parsed.SISWA.length} siswa, ${parsed.TRANSAKSI.length} transaksi).`,
+      appendAuditLog(parsed, {
+        userId: req.authUser!.USER_ID,
+        username: req.authUser!.USERNAME,
+        aktivitas: 'RESTORE_BACKUP',
+        modul: 'BACKUP',
+        referensi: filename || 'UPLOAD_JSON',
+        keterangan: `Database dipulihkan (${parsed.SISWA.length} siswa, ${parsed.TRANSAKSI.length} transaksi).`,
+      });
+      saveDatabase(parsed);
+      revokeAllSessionsExcept(req.authSession?.token);
+      res.json({
+        ok: true,
+        students: parsed.SISWA.length,
+        transactions: parsed.TRANSAKSI.length,
+      });
     });
-    saveDatabase(parsed);
-    res.json({
-      ok: true,
-      students: parsed.SISWA.length,
-      transactions: parsed.TRANSAKSI.length,
-    });
-  });
-});
+  })
+);
 
 app.get('/api/audit-logs', requireAuth, requireRole('ADMIN'), (req, res) => {
   const db = getDb();
@@ -2126,11 +2344,29 @@ app.get('/api/gas-files', requireAuth, requireRole('ADMIN'), (_req, res) => {
   res.json({ files });
 });
 
+// API 404 & Global JSON Error Handler (ensures /api/* always responds with clean JSON)
+app.all('/api/*', (_req, res) => {
+  res.status(404).json({ error: 'Endpoint API SITAB tidak ditemukan.' });
+});
+
+app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+  console.error('SITAB API Error:', err);
+  if (res.headersSent) return;
+  const message =
+    err instanceof Error && err.message
+      ? err.message
+      : 'Terjadi kesalahan internal pada server SITAB.';
+  res.status(500).json({ error: message });
+});
+
 // =========================================================================
-// VITE DEV / STATIC PROD SERVER ON PORT 3000
+// VITE DEV / STATIC PROD SERVER ON PORT 3000 (OR process.env.PORT)
 // =========================================================================
 async function startServer() {
-  const isProd = process.env.NODE_ENV === 'production' && fs.existsSync(path.resolve('dist/index.html'));
+  const hasDist = fs.existsSync(path.resolve('dist/index.html'));
+  const isProd =
+    process.env.NODE_ENV === 'production' ||
+    (hasDist && process.env.DISABLE_HMR !== 'true');
 
   if (isProd) {
     app.use(express.static(path.resolve('dist')));
@@ -2138,6 +2374,7 @@ async function startServer() {
       res.sendFile(path.resolve('dist/index.html'));
     });
   } else {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',

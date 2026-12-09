@@ -22,6 +22,7 @@ const DEFAULT_SCHOOL: SchoolInfo = {
 
 export default function App() {
   const [bootLoading, setBootLoading] = useState(true);
+  const [bootError, setBootError] = useState('');
   const [initialized, setInitialized] = useState(true);
   const [school, setSchool] = useState<SchoolInfo>(DEFAULT_SCHOOL);
   const [user, setUser] = useState<PublicUser | null>(null);
@@ -29,6 +30,7 @@ export default function App() {
   const [pendingWithdrawals, setPendingWithdrawals] = useState(0);
 
   const loadAuthStatus = useCallback(async () => {
+    setBootError('');
     try {
       const status = await apiRequest<{
         initialized: boolean;
@@ -45,6 +47,12 @@ export default function App() {
         tahunPelajaran: status.academicYear || prev.tahunPelajaran,
         logoUrl: status.logoUrl || '',
       }));
+    } catch (err) {
+      setBootError(
+        err instanceof Error
+          ? err.message
+          : 'Tidak dapat terhubung ke server SITAB.'
+      );
     } finally {
       setBootLoading(false);
     }
@@ -88,6 +96,29 @@ export default function App() {
     return (
       <div className="min-h-screen bg-[#0B1F3A] flex items-center justify-center text-white text-sm font-semibold">
         Memuat Sistem Informasi Tabungan Siswa (SITAB)...
+      </div>
+    );
+  }
+
+  if (bootError && !user) {
+    return (
+      <div className="min-h-screen bg-[#F8FAFC] flex items-center justify-center p-6">
+        <div className="w-full max-w-md bg-white border border-slate-200 rounded-xl p-6 space-y-4">
+          <h2 className="text-base font-bold text-[#0B1F3A]">Koneksi Server SITAB Terganggu</h2>
+          <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg p-3">
+            {bootError}
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              setBootLoading(true);
+              loadAuthStatus();
+            }}
+            className="w-full py-2.5 px-4 text-xs font-semibold text-white bg-[#0B1F3A] hover:bg-[#122D52] rounded-lg"
+          >
+            Muat Ulang Koneksi
+          </button>
+        </div>
       </div>
     );
   }

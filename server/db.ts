@@ -13,13 +13,92 @@ import type {
   UserRecord,
 } from './types.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const WORKSPACE_DATA_DIR = path.resolve(process.cwd(), 'data');
+const TMP_DATA_DIR = path.resolve('/tmp', 'sitab-data');
+
+function isDirectoryWritable(dir: string): boolean {
+  try {
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const probe = path.join(dir, `.write-test-${process.pid}-${Date.now()}`);
+    fs.writeFileSync(probe, 'ok', 'utf8');
+    fs.unlinkSync(probe);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function resolveWritableDataDir(): string {
+  const envDir = process.env.SITAB_DATA_DIR?.trim();
+  if (envDir) {
+    const resolvedEnvDir = path.resolve(envDir);
+    if (isDirectoryWritable(resolvedEnvDir)) {
+      return resolvedEnvDir;
+    }
+  }
+  if (isDirectoryWritable(WORKSPACE_DATA_DIR)) {
+    return WORKSPACE_DATA_DIR;
+  }
+  // Container filesystem or workspace data/ is read-only (e.g. non-root user in shared preview).
+  // Copy existing bundled sitab-db.json & logo into writable /tmp/sitab-data so login & writes work seamlessly.
+  if (!fs.existsSync(TMP_DATA_DIR)) {
+    fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
+  }
+  const bundledDb = path.join(WORKSPACE_DATA_DIR, 'sitab-db.json');
+  const tmpDb = path.join(TMP_DATA_DIR, 'sitab-db.json');
+  if (fs.existsSync(bundledDb) && !fs.existsSync(tmpDb)) {
+    try {
+      fs.copyFileSync(bundledDb, tmpDb);
+    } catch {
+      // Ignore copy errors and allow fresh setup
+    }
+  }
+  for (const ext of ['png', 'jpg', 'webp']) {
+    const bundledLogo = path.join(WORKSPACE_DATA_DIR, `school-logo.${ext}`);
+    const tmpLogo = path.join(TMP_DATA_DIR, `school-logo.${ext}`);
+    if (fs.existsSync(bundledLogo) && !fs.existsSync(tmpLogo)) {
+      try {
+        fs.copyFileSync(bundledLogo, tmpLogo);
+      } catch {
+        // Ignore logo copy errors
+      }
+    }
+  }
+  return TMP_DATA_DIR;
+}
+
+const DATA_DIR = resolveWritableDataDir();
 const BACKUP_DIR = path.join(DATA_DIR, 'backups');
 const DB_FILE = path.join(DATA_DIR, 'sitab-db.json');
-const DEFAULT_CSV_FILE = path.resolve(
-  process.cwd(),
-  'public/assets/aistudio/Salinan_TRANSAKSI_TABUNGAN_MI_MUSLIMAT_NU_fd82f8f4'
-);
+
+export function getWritableDataDir(): string {
+  return DATA_DIR;
+}
+
+export function getWorkspaceDataDir(): string {
+  return WORKSPACE_DATA_DIR;
+}
+
+function resolveDefaultCsvFile(): string {
+  const candidates = [
+    path.resolve(
+      process.cwd(),
+      'public/assets/aistudio/Salinan_TRANSAKSI_TABUNGAN_MI_MUSLIMAT_NU_fd82f8f4'
+    ),
+    path.resolve(
+      process.cwd(),
+      'dist/assets/aistudio/Salinan_TRANSAKSI_TABUNGAN_MI_MUSLIMAT_NU_fd82f8f4'
+    ),
+  ];
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return candidates[0];
+}
+
+const DEFAULT_CSV_FILE = resolveDefaultCsvFile();
 
 export const INITIAL_CLASSES: ClassRecord[] = [
   { KELAS_ID: 'KLS-1A', NAMA_KELAS: '1A', TINGKAT: 1, WALI_KELAS_ID: '', STATUS: 'AKTIF' },
@@ -143,11 +222,26 @@ function createEmptyDatabase(): SitabDatabase {
 }
 
 export function saveDatabase(db: SitabDatabase): void {
-  ensureDirectories();
-  const tempFile = `${DB_FILE}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tempFile, JSON.stringify(db, null, 2), 'utf8');
-  fs.renameSync(tempFile, DB_FILE);
   dbCache = db;
+  const payload = JSON.stringify(db, null, 2);
+  try {
+    ensureDirectories();
+    const tempFile = `${DB_FILE}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tempFile, payload, 'utf8');
+    fs.renameSync(tempFile, DB_FILE);
+  } catch (primaryErr) {
+    try {
+      if (!fs.existsSync(TMP_DATA_DIR)) {
+        fs.mkdirSync(TMP_DATA_DIR, { recursive: true });
+      }
+      const fallbackDb = path.join(TMP_DATA_DIR, 'sitab-db.json');
+      const fallbackTmp = `${fallbackDb}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      fs.writeFileSync(fallbackTmp, payload, 'utf8');
+      fs.renameSync(fallbackTmp, fallbackDb);
+    } catch (fallbackErr) {
+      console.error('SITAB saveDatabase error:', primaryErr, fallbackErr);
+    }
+  }
 }
 
 export function appendAuditLog(
@@ -388,8 +482,13 @@ export function createBackupSnapshot(db: SitabDatabase, createdBy: string, notes
   return meta;
 }
 
+export function isSafeBackupFilename(filename: string): boolean {
+  return /^BKP-[A-Za-z0-9_-]+\.json$/.test(filename);
+}
+
 export function readBackupFile(filename: string): string | null {
   const safeName = path.basename(filename);
+  if (safeName !== filename || !isSafeBackupFilename(safeName)) return null;
   const fullPath = path.resolve(BACKUP_DIR, safeName);
   if (!fullPath.startsWith(BACKUP_DIR + path.sep)) return null;
   if (!fs.existsSync(fullPath)) return null;

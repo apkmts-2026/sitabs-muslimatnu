@@ -38,6 +38,9 @@ function doPost(e) {
 
     // Semua endpoint di bawah wajib terautentikasi
     var actor = verifyGasSession(token);
+    if (String(actor.MUST_CHANGE_PASSWORD).toUpperCase() === 'TRUE' && action !== 'auth.changePassword') {
+      throw new Error('403: Anda wajib mengganti password awal sebelum mengakses data SITAB.');
+    }
 
     switch (action) {
       case 'auth.changePassword':
